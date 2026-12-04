@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 from fsspec.utils import merge_offset_ranges
 
+from segy._storage import StorageBackend
 from segy.arrays import HeaderArray
 from segy.arrays import TraceArray
 from segy.transforms import TransformPipeline
@@ -129,7 +130,7 @@ class AbstractIndexer(ABC):
 
     def __init__(  # noqa: PLR0913
         self,
-        fs: AbstractFileSystem,
+        fs: AbstractFileSystem | StorageBackend,
         url: str,
         spec: BaseDataType,
         max_value: int,
@@ -228,8 +229,11 @@ class AbstractIndexer(ABC):
             duplicates = {int(v): int(c) for v, c in zip(values, counts, strict=True)}
             logger.warning("Duplicate indices requested with counts %s:", duplicates)
 
-        starts, ends = self.indices_to_byte_ranges(indices)
-        buffer = merge_cat_file(self.fs, self.url, starts.tolist(), ends.tolist())
+        starts, ends = self.indices_to_byte_ranges(unique_indices)
+        if isinstance(self.fs, StorageBackend):
+            buffer = self.fs.read_ranges(starts.tolist(), ends.tolist())
+        else:
+            buffer = merge_cat_file(self.fs, self.url, starts.tolist(), ends.tolist())
         array = self.decode(buffer, raw)
         return array[index_order].squeeze()
 

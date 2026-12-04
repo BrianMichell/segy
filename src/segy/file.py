@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING
 from typing import cast
 
 import numpy as np
-from fsspec.core import url_to_fs
 
+from segy._storage import open_storage
 from segy.accessors import TraceAccessor
 from segy.arrays import HeaderArray
 from segy.config import SegyFileSettings
@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from fsspec import AbstractFileSystem
     from numpy.typing import NDArray
 
+    from segy._storage import StorageBackend
     from segy.indexing import AbstractIndexer
     from segy.schema import SegySpec
 
@@ -60,7 +61,6 @@ class SegyFile:
         url: The URL of the SEG-Y file on the filesystem.
     """
 
-    fs: AbstractFileSystem
     url: str
 
     def __init__(
@@ -73,8 +73,11 @@ class SegyFile:
         self.settings = settings or SegyFileSettings()
         self.header_overrides = header_overrides or SegyHeaderOverrides()
 
-        self.fs, self.url = url_to_fs(url, **self.settings.storage_options)
-        self._info = self.fs.info(self.url)
+        self._storage: StorageBackend = open_storage(
+            url,
+            self.settings.storage_options,
+        )
+        self.url = self._storage.url
 
         self.spec = self._initialize_spec(spec)
         self._update_spec()
@@ -85,11 +88,15 @@ class SegyFile:
 
         self.accessors = TraceAccessor(self.spec.trace, self.header_overrides)
 
+    @cached_property
+    def fs(self) -> AbstractFileSystem:
+        """Return the filesystem instance used to access the file."""
+        return self._storage.to_fsspec()
+
     @property
     def file_size(self) -> int:
         """Return file size in bytes."""
-        size: int = self._info["size"]
-        return size
+        return self._storage.size
 
     @property
     def samples_per_trace(self) -> int:
@@ -125,12 +132,10 @@ class SegyFile:
         """Read the raw textual file header bytes from store, based on spec."""
         text_hdr_spec = self.spec.text_header
 
-        buffer: bytes = self.fs.read_block(
-            fn=self.url,
-            offset=text_hdr_spec.offset,
+        return self._storage.read_range(
+            offset=cast("int", text_hdr_spec.offset),
             length=text_hdr_spec.itemsize,
         )
-        return buffer
 
     @cached_property
     def text_header(self) -> str:
@@ -145,9 +150,8 @@ class SegyFile:
         if ext_text_hdr_spec is None:
             return []
 
-        buffer = self.fs.read_block(
-            fn=self.url,
-            offset=ext_text_hdr_spec.offset,
+        buffer = self._storage.read_range(
+            offset=cast("int", ext_text_hdr_spec.offset),
             length=ext_text_hdr_spec.itemsize,
         )
 
@@ -156,9 +160,8 @@ class SegyFile:
     @cached_property
     def binary_header(self) -> HeaderArray:
         """Read binary header from store, based on spec."""
-        buffer_bytes = self.fs.read_block(
-            fn=self.url,
-            offset=self.spec.binary_header.offset,
+        buffer_bytes = self._storage.read_range(
+            offset=cast("int", self.spec.binary_header.offset),
             length=self.spec.binary_header.itemsize,
         )
         buffer = bytearray(buffer_bytes)
@@ -210,7 +213,7 @@ class SegyFile:
     def _infer_spec(self) -> SegyInferResult:
         """Scan the file and infer the endianness and SEG-Y standard."""
         logger.info("Scanning binary header to infer SEG-Y standard and endianness.")
-        bin_header_buffer = self.fs.read_block(fn=self.url, offset=3200, length=400)
+        bin_header_buffer = self._storage.read_range(offset=3200, length=400)
         endianness_action = infer_endianness(bin_header_buffer, self.settings)
         revision = interpret_revision(
             bin_header_buffer, endianness_action, self.header_overrides
@@ -281,7 +284,7 @@ class SegyFile:
     def sample(self) -> AbstractIndexer:
         """Way to access the file to fetch trace data only."""
         return DataIndexer(
-            self.fs,
+            self._storage,
             self.url,
             self.spec.trace,
             self.num_traces,
@@ -292,7 +295,7 @@ class SegyFile:
     def header(self) -> HeaderIndexer:
         """Way to access the file to fetch trace headers only."""
         return HeaderIndexer(
-            self.fs,
+            self._storage,
             self.url,
             self.spec.trace,
             self.num_traces,
@@ -303,7 +306,7 @@ class SegyFile:
     def trace(self) -> TraceIndexer:
         """Way to access the file to fetch full traces (headers + data)."""
         return TraceIndexer(
-            self.fs,
+            self._storage,
             self.url,
             self.spec.trace,
             self.num_traces,
